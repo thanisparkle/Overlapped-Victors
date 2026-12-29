@@ -1,32 +1,7 @@
-# Build folders
-build/
-build-*/
-/cmake-build-*/
-out/
-
-# Visual Studio Code
-.vscode/
-.history/
-*.code-workspace
-
-# Visual Studio
-.vs/
-
-# CLion
-.idea/
-
-# Zed
-.zed/
-
-# Sublime Text
-*.sublime-workspace
-
-# CMake presets
-CMakeUserPresets.json
-
-# MacOS
-.DS_Store/
-
-# Other
-.cache/
-__pycache__/
+name: Overlapped Victors
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    uses: geode-sdk/overlapped-victors/.github/workflows/build.yml@v3
+    with:
+      platforms: [win]
