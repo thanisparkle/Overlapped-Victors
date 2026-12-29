@@ -1,0 +1,253 @@
+#include <Geode/Geode.hpp>
+#include <Geode/modify/PlayLayer.hpp>
+#include <Geode/modify/LevelInfoLayer.hpp>
+#include <fstream>
+#include <vector>
+#include <cstdint>
+
+using namespace geode::prelude;
+
+#pragma pack(push, 1)
+struct OVHeader {
+    char magic[4] = {'O', 'V', 'P', '2'};
+    uint8_t isOldVersion = 0;
+    int32_t frameOffset = 0;
+    int32_t iconID = 1;
+    int32_t color1 = 0;
+    int32_t color2 = 3;
+    uint8_t glow = 0;
+    uint32_t frameCount = 0;
+};
+
+struct OVFrame {
+    float p1X, p1Y, p1Rot;
+    uint8_t p1Cube;
+    float p2X, p2Y, p2Rot;
+    uint8_t p2Cube;
+    uint8_t isDual;
+};
+#pragma pack(pop)
+
+struct VictorGhost {
+    OVHeader header;
+    SimplePlayer* sprite1 = nullptr;
+    SimplePlayer* sprite2 = nullptr;
+    std::vector<OVFrame> frames;
+};
+
+// 1. Add a button to the Level Info screen to manage/open this level's victor files
+class $modify(OVLevelInfoLayer, LevelInfoLayer) {
+    bool init(GJGameLevel* level, bool challenge) {
+        if (!LevelInfoLayer::init(level, challenge)) return false;
+
+        if (auto leftMenu = this->getChildByID("left-side-menu")) {
+            auto spr = CCSprite::createWithSpriteFrameName("GJ_plainBtn_001.png");
+            auto icon = SimplePlayer::create(GameManager::sharedState()->getPlayerFrame());
+            icon->setScale(0.55f);
+            icon->setPosition(spr->getContentSize() / 2);
+            spr->addChild(icon);
+
+            auto btn = CCMenuItemSpriteExtra::create(
+                spr, this, menu_selector(OVLevelInfoLayer::onOpenVictorsFolder)
+            );
+            btn->setID("overlapped-victors-btn"_spr);
+            leftMenu->addChild(btn);
+            leftMenu->updateLayout();
+        }
+        return true;
+    }
+
+    void onOpenVictorsFolder(CCObject*) {
+        int levelID = m_level->m_levelID.value();
+        auto dir = Mod::get()->getSaveDir() / "paths" / std::to_string(levelID);
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        file::openFolder(dir);
+    }
+};
+
+// 2. Record completions and render all overlapped victor cubes in PlayLayer
+class $modify(OVPlayLayer, PlayLayer) {
+    struct Fields {
+        std::vector<VictorGhost> m_victors;
+        std::vector<OVFrame> m_recordedFrames;
+        CCNode* m_ghostContainer = nullptr;
+        int64_t m_tick = 0;
+        bool m_isRecording = false;
+    };
+
+    bool init(GJGameLevel* level, bool useReplay, bool dontCreateObjects) {
+        if (!PlayLayer::init(level, useReplay, dontCreateObjects)) return false;
+
+        m_fields->m_ghostContainer = CCNode::create();
+        m_fields->m_ghostContainer->setZOrder(15);
+        m_objectLayer->addChild(m_fields->m_ghostContainer);
+
+        if (Mod::get()->getSettingValue<bool>("enabled")) {
+            loadVictors(level->m_levelID.value());
+        }
+        return true;
+    }
+
+    SimplePlayer* createGhostSprite(const OVHeader& header, bool tintVersions, GLubyte opacity) {
+        auto gm = GameManager::sharedState();
+        auto player = SimplePlayer::create(header.iconID);
+
+        if (tintVersions) {
+            if (header.isOldVersion) {
+                player->setColor({0, 255, 255});
+                player->setSecondColor({0, 150, 255});
+            } else {
+                player->setColor({255, 215, 0});
+                player->setSecondColor({255, 140, 0});
+            }
+        } else {
+            player->setColor(gm->colorForIdx(header.color1));
+            player->setSecondColor(gm->colorForIdx(header.color2));
+        }
+
+        if (header.glow) {
+            player->setGlowOutline(gm->colorForIdx(header.color2));
+        }
+
+        player->setOpacity(opacity);
+        player->setVisible(false);
+        m_fields->m_ghostContainer->addChild(player);
+        return player;
+    }
+
+    void loadVictors(int levelID) {
+        auto dir = Mod::get()->getSaveDir() / "paths" / std::to_string(levelID);
+        std::error_code ec;
+        if (!std::filesystem::exists(dir, ec)) return;
+
+        int64_t opacity = Mod::get()->getSettingValue<int64_t>("ghost-opacity");
+        bool tintVersions = Mod::get()->getSettingValue<bool>("tint-by-version");
+
+        for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+            if (entry.path().extension() != ".ovpath") continue;
+
+            std::ifstream in(entry.path(), std::ios::binary);
+            if (!in) continue;
+
+            OVHeader header;
+            in.read(reinterpret_cast<char*>(&header), sizeof(OVHeader));
+            if (!in || std::memcmp(header.magic, "OVP2", 4) != 0) continue;
+
+            std::vector<OVFrame> frames(header.frameCount);
+            in.read(reinterpret_cast<char*>(frames.data()), header.frameCount * sizeof(OVFrame));
+            if (!in) continue;
+
+            VictorGhost ghost;
+            ghost.header = header;
+            ghost.sprite1 = createGhostSprite(header, tintVersions, static_cast<GLubyte>(opacity));
+            ghost.sprite2 = createGhostSprite(header, tintVersions, static_cast<GLubyte>(opacity));
+            ghost.frames = std::move(frames);
+            m_fields->m_victors.push_back(std::move(ghost));
+        }
+    }
+
+    bool isPlayerCube(PlayerObject* p) {
+        if (!p) return false;
+        return !p->m_isShip && !p->m_isBall && !p->m_isBird &&
+               !p->m_isDart && !p->m_isRobot && !p->m_isSpider && !p->m_isSwing;
+    }
+
+    void resetLevel() {
+        PlayLayer::resetLevel();
+        m_fields->m_tick = 0;
+        m_fields->m_recordedFrames.clear();
+        m_fields->m_isRecording = Mod::get()->getSettingValue<bool>("record-completions") && !m_isPracticeMode;
+    }
+
+    void postUpdate(float dt) {
+        PlayLayer::postUpdate(dt);
+
+        if (m_fields->m_isRecording && m_player1) {
+            OVFrame f{};
+            f.p1X = m_player1->getPositionX();
+            f.p1Y = m_player1->getPositionY();
+            f.p1Rot = m_player1->getRotation();
+            f.p1Cube = isPlayerCube(m_player1) ? 1 : 0;
+
+            f.isDual = m_isDualMode ? 1 : 0;
+            if (m_isDualMode && m_player2) {
+                f.p2X = m_player2->getPositionX();
+                f.p2Y = m_player2->getPositionY();
+                f.p2Rot = m_player2->getRotation();
+                f.p2Cube = isPlayerCube(m_player2) ? 1 : 0;
+            }
+            m_fields->m_recordedFrames.push_back(f);
+        }
+
+        bool enabled = Mod::get()->getSettingValue<bool>("enabled");
+        bool cubeOnly = Mod::get()->getSettingValue<bool>("cube-only");
+        bool showOld = Mod::get()->getSettingValue<bool>("show-old-version");
+        bool showNew = Mod::get()->getSettingValue<bool>("show-new-version");
+
+        for (auto& v : m_fields->m_victors) {
+            bool versionAllowed = enabled && (v.header.isOldVersion ? showOld : showNew);
+            int64_t idx = m_fields->m_tick + v.header.frameOffset;
+
+            if (!versionAllowed || idx < 0 || static_cast<size_t>(idx) >= v.frames.size()) {
+                v.sprite1->setVisible(false);
+                v.sprite2->setVisible(false);
+                continue;
+            }
+
+            const auto& f = v.frames[idx];
+
+            // Player 1 cube
+            if (!cubeOnly || f.p1Cube == 1) {
+                v.sprite1->setVisible(true);
+                v.sprite1->setPosition({f.p1X, f.p1Y});
+                v.sprite1->setRotation(f.p1Rot);
+            } else {
+                v.sprite1->setVisible(false);
+            }
+
+            // Player 2 cube (during duals)
+            if (f.isDual == 1 && (!cubeOnly || f.p2Cube == 1)) {
+                v.sprite2->setVisible(true);
+                v.sprite2->setPosition({f.p2X, f.p2Y});
+                v.sprite2->setRotation(f.p2Rot);
+            } else {
+                v.sprite2->setVisible(false);
+            }
+        }
+
+        m_fields->m_tick++;
+    }
+
+    void levelComplete() {
+        PlayLayer::levelComplete();
+
+        if (!m_fields->m_isRecording || m_fields->m_recordedFrames.empty()) return;
+        m_fields->m_isRecording = false;
+
+        int levelID = m_level->m_levelID.value();
+        auto dir = Mod::get()->getSaveDir() / "paths" / std::to_string(levelID);
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+
+        auto gm = GameManager::sharedState();
+        OVHeader header;
+        header.isOldVersion = Mod::get()->getSettingValue<bool>("record-as-old-version") ? 1 : 0;
+        header.frameOffset = 0;
+        header.iconID = gm->getPlayerFrame();
+        header.color1 = gm->getPlayerColor();
+        header.color2 = gm->getPlayerColor2();
+        header.glow = gm->getPlayerGlow() ? 1 : 0;
+        header.frameCount = static_cast<uint32_t>(m_fields->m_recordedFrames.size());
+
+        auto timestamp = std::chrono::system_clock::now().time_since_epoch().count();
+        auto outPath = dir / fmt::format("run_{}.ovpath", timestamp);
+
+        std::ofstream out(outPath, std::ios::binary);
+        if (out) {
+            out.write(reinterpret_cast<const char*>(&header), sizeof(OVHeader));
+            out.write(reinterpret_cast<const char*>(m_fields->m_recordedFrames.data()),
+                      m_fields->m_recordedFrames.size() * sizeof(OVFrame));
+        }
+    }
+};
