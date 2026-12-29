@@ -1,7 +1,7 @@
-name: Overlapped Victors
+name: Build Geode Mod
 on: [push, workflow_dispatch]
 jobs:
   build:
-    uses: geode-sdk/overlapped-victors/.github/workflows/build.yml@v3
+    uses: geode-sdk/build-geode-mod/.github/workflows/build.yml@v3
     with:
       platforms: [win]
